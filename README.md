@@ -10,6 +10,10 @@ The report as PDF: [Coursework_Cash_Franz_Koerner.pdf](Coursework_Cash_Franz_Koe
 
 The non-linear models clearly outperform the linear ones, with gradient boosting performing best. The single regression tree overfits, and PCA does not improve any of the models.
 
+![Cross-validated RMSE by model](https://franzkoerner.com/projekte/cash-holdings/modellvergleich.png)
+
+*Cross-validated RMSE by model, with and without PCA.*
+
 ## Data
 
 The data are not included in this repository.
@@ -21,6 +25,6 @@ The data are not included in this repository.
 
 Requires R, Quarto and the packages tidyverse, here, arrow, readxl, janitor, skimr, caret, glmnet, rpart, randomForest, gbm, nnet, factoextra, ggcorrplot and patchwork.
 
-```
+```         
 quarto render Coursework_Cash_Franz_Koerner.qmd
 ```
