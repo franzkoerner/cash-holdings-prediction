@@ -1,0 +1,6 @@
+* text=auto
+*.qmd linguist-language=R linguist-detectable
+*.bib linguist-detectable=false
+*.csl linguist-detectable=false
+*.html linguist-generated
+*_files/** linguist-generated

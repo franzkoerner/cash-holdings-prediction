@@ -1,0 +1,2733 @@
+---
+title: "Coursework: Cash Holdings of US-Firms"
+subtitle: "Forecast of the cash-to-asset ratio of US-Firms based on their respective balance sheet and sector data."
+author: "Franz Körner"
+lang: en
+csl: ieee.csl
+bibliography: literature.bib
+format:
+    html:
+        toc: true
+        toc-depth: 3
+        toc-location: left
+        toc-title: "Contents"
+        number-sections: true
+
+        theme: cosmo
+        code-fold: show
+        code-tools: true
+        fig-cap-location: bottom
+        html-math-method: mathjax
+
+        embed-resources: true
+
+        df-print: paged
+    pdf:
+        include-in-header:
+            text: |
+                \usepackage{fvextra}
+                \DefineVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines,breakanywhere}
+        toc: true
+        toc-depth: 3
+---
+
+# Introduction
+
+This coursework tries to answer the question of whether the cash-to-asset ratio can be forecast with the fundamental data given by firms. Because of the companies' obligations to submit this data to the SEC (United States Securities and Exchange Commission), the available data could be a good basis for further analysis.
+
+Because of SEC requirements for submitting key figures which allows the same position to be named slightly different, the data is highly heterogeneous, with a wide variety of variable names for the same figure. Thousands of entries of the dataset have to be harmonized, such as standardizing balance sheet information where some companies reported figures in thousands.
+
+The used dataset is from Kaggle [@vanak_enhanced_2026] where the author took publicly available SEC data and applied an automated script to it, scraping the raw SEC filings and harmonizing it to make it consistent. This involved correcting mis-scaled values, removing financial institutions, and applying other standardizations that happened inside a firm's logical universe. Thus, the Kaggle dataset has already been cleaned of the most illogical measurement errors. In addition, various sector datasets from economist Aswath Damodaran [@damodaran_betas_2024; @damodaran_industry_2026; @damodaran_insider_2025; @damodaran_price_2024] were considered to potentially improve the predicition by adding more dimensions.
+
+```{r}
+#| label: "library-import"
+#| output: false
+
+options(scipen = 5) # sets the threshold for scientific notation (for tables)
+
+# loading the needed libraries
+
+library(arrow)
+library(here)
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(skimr)
+library(patchwork)
+library(ggcorrplot)
+library(factoextra)
+library(caret)
+library(glmnet)
+library(randomForest)
+library(rpart)
+library(nnet)
+library(gbm)
+```
+
+```{r}
+#| label: "abbreviations"
+#| tbl-cap: "Abbreviations used throughout the analysis."
+
+tribble(
+    ~Abbreviation, ~Meaning,
+    "SEC", "United States Securities and Exchange Commission",
+    "EDGAR", "Electronic Data Gathering, Analysis, and Retrieval",
+    "XBRL", "eXtensible Business Reporting Language",
+    "US-GAAP", "United States Generally Accepted Accounting Principles",
+    "SIC", "Standard Industrial Classification",
+    "adsh", "Accession Number (Document Submission Header)",
+    "CIK", "Central Index Key",
+    "10-K", "Annual report filed with the SEC",
+    "10-K/A", "Amended annual report",
+    "10-Q", "Quarterly report filed with the SEC",
+    "OLS", "Ordinary Least Squares",
+    "ENET", "Elastic Net",
+    "GBM", "Gradient Boosting Machine",
+    "RF", "Random Forest",
+    "NN", "Neural Network",
+    "PCA", "Principal Component Analysis",
+    "PC", "Principal Component",
+    "CV", "Cross Validation",
+    "RMSE", "Root Mean Squared Error",
+    "R&D", "Research and Development",
+    "OTC", "Over-the-Counter",
+    "NYSE", "New York Stock Exchange"
+) |>
+knitr::kable()
+```
+
+# Collection / Preparation
+
+## Import and Basic Cleaning
+
+All of the datasets are available in the working directory and get loaded into the R environment. Because every firm reports more than 100 figures per filing, the redundancy in reporting increases the file size to a certain extent. Because of this the author of the dataset split the XBRL-Data from the SEC into a `submissions.csv` containing the submissions data the firms send to the SEC like the period, the SIC-code, adsh number and the filing type with the respective figures in the `figures.parquet`. Now these two datasets have to be joined with the primary key being the `adsh`-number as an unique ID. This works because the EDGAR-System of the SEC assigns every filing of a firm an individual number.
+
+```{r}
+#| label: "SEC-data"
+#| warning: true
+
+# load the submissions dataset
+# one row equals one report of a firm to the SEC database
+
+submissions <- read_csv(
+    here("datasets", "US-GAAP_financial_statement_data", "submissions.csv"),
+    col_types = cols(adsh = col_character()) # because adsh is an id, zeros at the front might get cut if readr assumes them as double
+    )
+
+# load the figures dataset
+# the respective adsh key 
+
+figures <- read_parquet(
+    here("datasets", "US-GAAP_financial_statement_data", "figures.parquet")
+    ) |>
+    mutate(adsh = as.character(adsh)) # double check if character for later join, for parquet the type is already known
+
+# combining the submissions and figures data set with an left join by the Accession Number (adsh)
+
+# every submission gets multiple figures assigned meaning that there are now mutiple submission rows (in the normal case, in this one it returns a warning indicating that there might be multiple submissions with the same adsh number)
+
+fundamental_data <- submissions |>
+    left_join(
+        figures,
+        by = "adsh"
+    )
+```
+
+Usually when matching one entry to multiple rows there should be a one to many assignment. The warning states that there are multiple submissions with the same `adsh` getting assigned to multiple figures in the other dataset. Later on this will get tested if the respective chosen year still has this error.
+
+```{r}
+#| label: "check-duplicates"
+#| tbl-cap: "Submissions with duplicated adsh-numbers."
+
+nrow(submissions)
+
+submissions |>
+    count(adsh) |>
+    filter(n > 1) |>
+    arrange(desc(n)) |>
+    rename(
+        "Accession Number (adsh)" = adsh,
+        "Count" = n
+    ) |>
+    knitr::kable()
+```
+
+With over 280,000 filings, having only 26 rows containing duplicates is insignificant if they do not influence the chosen year of the analysis. Since a company's cash ratio is to be estimated based on its SEC filings from a specific year, it is necessary to consider which year best reflects current conditions and provides a solid data foundation. The basis for this is a company's 10-K annual report, with the analysis focusing on the most recent year in which the highest number of filings took place.
+
+```{r}
+#| label: "filings-per-year"
+#| tbl-cap: "Number of 10-K filings per year."
+
+submissions |>
+    filter(form == "10-K") |>
+    count(
+        Year = lubridate::year(period), # extracts the year as integer from the period (2026 out of 2026-02-28 as example)
+        sort = TRUE
+    ) |>
+    mutate(Year = as.character(Year)) |>
+    slice_head(n = 10) |>
+    rename(
+        "Count" = n
+    ) |>
+    knitr::kable()
+```
+
+Using 2023 as the data basis makes sense in order to minimize the structural effects of the coronavirus pandemic. With over 5,000 submissions, a sufficient number of companies have filed their annual financial statements to perform an analysis. More recent years, such as 2025, are unsuitable for this purpose because companies may not yet have submitted their statements, resulting in less available data.
+
+In the next step, the data is filtered by the year 2023.
+
+```{r}
+#| label: "2023-filter"
+
+# filter for the year 2023 to have a basis
+
+fundamental_data_2023 <- fundamental_data |>
+    filter(
+        lubridate::year(period) == 2023
+    ) |>
+    select(
+        adsh,
+        cik,
+        ticker,
+        sic,
+        form,
+        amendment_adsh,
+        is_amended,
+        period,
+        tag,
+        reported_figure,
+        reported_figure_py,
+        is_computed
+    )
+```
+
+The next step involves checking how many of these submissions were revised in the 10-K filing.
+
+```{r}
+#| label: "check-2023-revisions"
+#| tbl-cap: "Number of original and amended 10-K filings in 2023."
+
+fundamental_data_2023 |>
+    distinct(adsh, form) |> # table in long format, counting only on form would give back the number of forms times the adsh, so a combination of adsh and form is applied
+    count(form) |>
+    rename(
+        "Count" = n,
+        "Form Type" = form
+    ) |>
+    knitr::kable()
+```
+
+In total, over 750 10-K filings for 2023 were revised which represents a significant portion and the revised filing must be used for the respective companies to decrease the measurement error.
+
+The data is now filtered to include only those entries where the `is_amended` column has a value of `FALSE`. If an original 10-K filing has been amended, it is assigned the value `TRUE`, which an algorithm filters out.
+
+```{r}
+#| label: "filter-for-10k"
+
+fundamental_data_2023 <- fundamental_data_2023 |>
+    filter(
+        form %in% c("10-K", "10-K/A"),
+        is_amended == FALSE
+    )
+```
+
+```{r}
+#| label: "check-10k"
+#| tbl-cap: "Filing types remaining after removing amended reports."
+
+fundamental_data_2023 |>
+    distinct(adsh, form) |>
+    count(form) |>
+    rename(
+        "Count" = n,
+        "Form Type" = form
+    ) |>
+    knitr::kable()
+```
+
+Fewer 10-K/A values remain than before, as these may have undergone further revision. This is checked below.
+
+```{r}
+#| label: "verify-10ka-revision"
+#| tbl-cap: "Amendment status of the 10-K/A filings."
+
+fundamental_data |>
+    filter(
+        lubridate::year(period) == 2023,
+        form == "10-K/A"
+    ) |>
+    distinct(
+        adsh,
+        is_amended
+    ) |>
+    count(is_amended) |>
+    rename(
+        "Count" = n,
+        "Is Amended" = is_amended
+    ) |>
+    knitr::kable()
+```
+
+Since 670 + 88 is 758 this holds. No `NA` values, just some 10-K/A filings having `is_amended = TRUE` itself, getting replaced by newer 10-K/A filings.
+
+Next, the `many-to-many` warning is checked to see if it persists in the data filtered for 2023. This is done by taking the redundant filings from the submissions and comparing them with the submissions in the 2023 dataset.
+
+```{r}
+#| label: "2023-duplicates-adsh-check"
+
+# check if there are duplicates in the 2023 filtered dataset
+
+duplicates_adsh <- submissions |>
+    count(adsh) |>
+    filter(n > 1) |>
+    pull(adsh)
+
+fundamental_data_2023 |>
+    filter(adsh %in% duplicates_adsh) |> # filter for every duplicate
+    distinct(
+        adsh, # distinct() would reduces every potentially duplicated row to one entry in the table given out
+        ticker
+    ) |>
+    nrow()
+```
+
+This is the evidence that there are no duplicates in the 2023 data. This allows the `many-to-many` warning for this filtered dataset to be ignored.
+
+In the next step, sector data from Aswath Damodaran is loaded to add additional dimensions into the calculation. However, it should be noted that these values are sector-specific and are not available for each individual company.
+
+```{r}
+#| warning: false
+#| label: "damodaran-data"
+
+# load the damodaran data
+
+# load the industry betas dataset
+
+betas <- read_excel(
+    here("datasets", "betas23.xls"),
+    sheet = "Industry Averages", # choose a specific sheet
+    skip = 9 # skip the first nine rows
+    ) |>
+        clean_names()
+
+# load the price and value to book ratios by sector dataset
+
+pbv <- read_excel(
+    here("datasets", "pbvdata23.xls"),
+    sheet = "Industry Averages",
+    skip = 7
+    ) |>
+        clean_names()
+
+# load the insider and institutional holdings by sector dataset
+
+inshold <- read_excel(
+    here("datasets", "inshold24.xls"),
+    sheet = "Industry Averages",
+    skip = 7
+    ) |>
+        clean_names()
+
+# load the industry name of each firm dataset
+
+indname <- read_excel(
+    here("datasets", "indname.xlsx"),
+    sheet = "By company name"
+    ) |>
+        clean_names()
+```
+
+```{r}
+#| label: "sector-data-preparation"
+#| warning: false
+
+# join the damodaran datasets together by a join with the `industry_name` as key
+
+# clean beta dataset
+
+betas <- betas |>
+    select(
+        industry_name,
+        beta
+    )
+
+# clean pbv dataset
+
+pbv <- pbv |>
+    select(
+        industry_name,
+        pbv
+    ) |>
+    mutate(pbv = as.numeric(pbv)) # potentially creating NA values for possible strings inside the column, removing the warning in the output
+
+# clean inshold dataset
+
+inshold <- inshold |>
+    select(
+        industry_name,
+        institutional_holdings,
+        insider_holdings
+    )
+```
+
+Because the SEC data covers firms listed in the United States, the analysis filters for tickers on US stock exchanges. This is important because US firms could also be listed on foreign exchanges, which would create mismatches when joining with Damodaran's US-focused sector data.
+
+```{r}
+#| label: "ticker-join-preparation"
+#| tbl-cap: "Stock exchanges of US-listed firms."
+
+# get the respective sector of a ticker to join the damodaran data with the SEC dataset
+
+indname <-  indname |>
+    select(
+        company_name,
+        exchange_ticker,
+        industry_group,
+        country
+    ) |>
+    filter(
+        country == "United States" # filter for companies from the United States because the SEC Data and damodaran data only covers US data
+    )
+
+# look for the stock exchanges US companies are listed on
+
+indname |>
+    mutate(
+        exchange = str_remove(
+            exchange_ticker,
+            ":.*" # removes everything including the : and everything after the : to get only the stock exchange
+        )
+    ) |>
+    count(
+        exchange,
+        sort = TRUE
+    ) |>
+    slice_head(n = 15) |>
+    rename(
+        "Exchange" = exchange,
+        "Count" = n
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "us-stock-exchanges"
+#| tbl-cap: "US Stock exchanges."
+
+# since there are multiple international stock exchanges listing  US stocks, a filter for only for US stock exchanges is applied
+
+# keep: OTCPK, NYSE, NasdaqGS, NasdaqCM, NasdaqGM, NYSEAM
+
+# drop the rest (dropping also BATS, which is american but has only one entry)
+
+us_exchanges <- c("OTCPK", "NYSE", "NasdaqGS", "NasdaqCM", "NasdaqGM", "NYSEAM")
+
+indname_us_exchanges <- indname |>
+    mutate(
+        exchange = str_remove(
+            exchange_ticker,
+            ":.*"
+        )
+    ) |>
+    filter(
+        exchange %in% us_exchanges
+    )
+
+indname_us_exchanges |>
+    count(
+        exchange,
+        sort = TRUE
+    ) |>
+    rename(
+        "Exchange" = exchange,
+        "Count" = n
+    ) |>
+    knitr::kable()
+
+indname_us_exchanges <- indname_us_exchanges |>
+    mutate(
+        ticker = str_remove(
+            exchange_ticker,
+            ".*:" # removes everything beginning at the front till the : (dot means any character and the star means zero or more of them)
+        )
+    )
+
+# check if there are duplicate tickers
+
+nrow(indname_us_exchanges)
+
+n_distinct(indname_us_exchanges$ticker)
+```
+
+There are 5870 rows and 5870 distinct tickers, indicating that there are no duplicates.
+
+In the next step, the tickers belonging to American companies and traded on American stock exchanges are joined with the respective sector values.
+
+```{r}
+#| label: "sector-data-join"
+
+sector_data <- indname_us_exchanges |>
+    rename(
+        industry_name = industry_group
+    ) |>
+    select(
+        industry_name,
+        ticker
+    ) |>
+    left_join(
+        betas,
+        by = "industry_name"
+    ) |>
+    left_join(
+        pbv,
+        by = "industry_name"
+    ) |>
+    left_join(
+        inshold,
+        by = "industry_name"
+    )
+```
+
+For the next join, the key is each company's ticker. Since the tickers appear in various formats, both versions are standardized to a common format.
+
+```{r}
+#| label: "ticker-check"
+#| tbl-cap: "Ticker spelling in the sector data."
+
+sector_data |>
+    select(ticker) |>
+    slice_head(n = 5) |>
+    rename(
+        "Ticker" = ticker
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "ticker-check2"
+#| tbl-cap: "Ticker spelling in the fundamental data."
+
+fundamental_data_2023 |>
+    select(ticker) |>
+    distinct() |>  # because the data is still in long format having multiple rows for the same ticker because of the figures reported
+    slice_head(n = 5) |>
+    rename(
+        "Ticker" = ticker
+    ) |>
+    knitr::kable()    
+```
+
+The difference in spelling can be seen. In this case, both spellings are converted to lowercase format.
+
+```{r}
+#| label: "lowercase-formatting"
+#| tbl-cap: "Ticker symbols after conversion to lowercase."
+
+sector_data <- sector_data |>
+    mutate(
+        ticker = str_to_lower(ticker)
+    )
+
+sector_data |>
+    select(ticker) |>
+    slice_head(n = 5) |>
+    rename(
+        "Ticker" = ticker
+    ) |>
+    knitr::kable() 
+```
+
+The extent to which the tickers in both datasets match is now being examined.
+
+```{r}
+#| label: "mismatch-check"
+
+# tickers being in fundamental_data_2023 but not in sector_data
+
+setdiff( # tickers in fundamental data that does not match with the tickers of sector_data
+    fundamental_data_2023$ticker,
+    sector_data$ticker
+) |>
+    length()
+
+# tickers being in sector_data but not in fundamental_data_2023
+
+setdiff(
+    sector_data$ticker,
+    fundamental_data_2023$ticker
+) |>
+    length()
+```
+
+It now has to be determined whether this problem arises simply because different companies are represented in the respective datasets, or if there are other issues, such as spelling.
+
+```{r}
+#| label: "check-coverage"
+
+n_distinct(fundamental_data_2023$ticker)
+n_distinct(sector_data$ticker)
+```
+
+The fact that `sector_data` contains more tickers already explains a large portion of the mismatches. As a next step, it should be checked whether the number of mismatches decreases if any special characters within the tickers are removed.
+
+```{r}
+#| label: "check-spelling"
+
+# keep in the ticker column only characters from a to z and numbers from 0 to 9
+
+fund_ticker_clean <- str_remove_all( # removes every occurence
+    fundamental_data_2023$ticker,
+    "[^a-z0-9]" # brackets define a class, ^ defines NOT, so everything gets removed which is not a number form 0 to 9 or a small letter from a to z
+)
+
+sect_ticker_clean <- str_remove_all(
+    sector_data$ticker,
+    "[^a-z0-9]"
+)
+
+# before
+
+setdiff(
+    fundamental_data_2023$ticker,
+    sector_data$ticker
+) |>
+    length()
+
+# after
+
+setdiff(
+    fund_ticker_clean,
+    sect_ticker_clean
+) |>
+    length()
+```
+
+One can see that even a rough cleanup yields 22 more matches. In the next step it gets checked how often suffixes occur.
+
+```{r}
+#| label: "suffix-check"
+
+# check how many tickers have a suffix for a share class or a trading status
+
+n_distinct( # only keep tickers with TRUE values
+    sector_data$ticker[str_detect(
+        sector_data$ticker,
+        "[.\\-]" # one of the two items in this class
+    )]
+)
+
+n_distinct(
+    fundamental_data_2023$ticker[str_detect(
+        fundamental_data_2023$ticker,
+        "[.\\-]"
+    )]  
+)
+```
+
+There are only 116 of the tickers in `sector_data` and 11 in `fundamental_data_2023` having a suffix. Because these are not actual parts of the ticker they get removed.
+
+```{r}
+#| label: "clean-tickers"
+
+fundamental_data_2023 <- fundamental_data_2023 |>
+    mutate(
+        ticker_clean = str_remove_all(
+            ticker,
+            "[^a-z0-9]"
+        )
+    )
+
+sector_data <- sector_data |>
+    mutate(
+        ticker_clean = str_remove_all(
+            ticker,
+            "[^a-z0-9]"
+        )
+    )
+```
+
+The next step is to join the fundamental data `fundamental_data_2023` with the sector data `sector_data`.
+
+```{r}
+#| label: "fundamental-sector-join"
+
+company_data_2023 <- fundamental_data_2023 |>
+    left_join(
+        sector_data,
+        by = "ticker_clean"
+    )
+
+n_distinct(company_data_2023$ticker_clean)
+```
+
+All of the 5,266 SEC companies were included because of the left join. The next step involves converting the dataset into wide format. Currently, the positions from the SEC data appear in the dataset as a key combination of `adsh`, `tag`, and `reported_figure`. The wide transformation assigns a single row to each ticker, with the respective variables represented as columns. However, not all tags are adopted in this process. Only the most important ones which were reported relatively frequently and offering a strong explanatory value were chosen. For this reason, the frequency of the tags is checked first.
+
+```{r}
+#| label: "tag-frequency"
+#| tbl-cap: "The 30 most frequently reported SEC tags."
+
+company_data_2023 |>
+    count(
+        tag,
+        sort = TRUE
+    ) |>
+    slice_head(n = 30) |>
+    rename(
+        "Tag" = tag,
+        "Count" = n
+    ) |>
+    knitr::kable()
+```
+
+Now that the data structure is known, the appropriate tags can be used to transform the dataset into wide format.
+
+```{r}
+#| label: "wide-format-transformation"
+
+# filtering out the tags needed from the original SEC data
+
+tags_SEC <- c(
+    "Assets",
+    "NetIncomeLoss",
+    "CashAndCashEquivalentsAtCarryingValue",
+    "NetCashProvidedByUsedInOperatingActivities",
+    "Liabilities",
+    "Revenues",
+    "StockholdersEquity",
+    "ResearchAndDevelopmentExpense",
+    "AssetsCurrent",
+    "LiabilitiesCurrent",
+    "OperatingIncomeLoss",
+    "NetCashProvidedByUsedInInvestingActivities",
+    "NetCashProvidedByUsedInFinancingActivities",
+    "DepreciationDepletionAndAmortization",
+    "RetainedEarningsAccumulatedDeficit"
+)
+
+company_data_2023 <- company_data_2023 |>
+    filter(tag %in% tags_SEC) |>
+    select(
+        ticker_clean,
+        tag,
+        reported_figure,
+        beta,
+        pbv,
+        institutional_holdings,
+        insider_holdings
+    ) |>
+    pivot_wider(
+        names_from = tag, # the new column names
+        values_from = reported_figure # the values that fill the rows of the columns
+
+        # remaining columns: rows with identical values get collapsed to one row
+    )
+```
+
+```{r}
+#| label: "tag-description"
+#| tbl-cap: "Description of the selected SEC tags."
+
+tibble::tribble(
+    ~Tag, ~Description,
+    "Assets", "Total assets, containing everything a firm owns.",
+    "AssetsCurrent", "Current assets, could be transformed to cash within one year.",
+    "Liabilities", "Total liabilities, containing everything a firm owes.",
+    "LiabilitiesCurrent", "Current liabilities, due within one year.",
+    "CashAndCashEquivalentsAtCarryingValue", "Cash and other holdings that are very liquid short-term wise.",
+    "StockholdersEquity", "Book value of equity, being assets minus liabilities.",
+    "RetainedEarningsAccumulatedDeficit", "Profits retained in the firm. Could be also negative if there are overall more losses.",
+    "Revenues", "Total revenues generated by the firm in a period.",
+    "NetIncomeLoss", "Profit or loss after deducting all expenses.",
+    "OperatingIncomeLoss", "Profit or loss before deducting interest and taxes.",
+    "ResearchAndDevelopmentExpense", "Spendings on research and development.",
+    "DepreciationDepletionAndAmortization", "Non-cash expense reflecting asset wear and amortization.",
+    "NetCashProvidedByUsedInOperatingActivities", "Cash generated from operating activities.",
+    "NetCashProvidedByUsedInInvestingActivities", "Cash used for or from investments",
+    "NetCashProvidedByUsedInFinancingActivities", "Cash from or to financing (debt, equity, dividends)."
+) |>
+knitr::kable()
+```
+
+```{r}
+#| label: "overview-summary"
+#| tbl-cap: "Summary statistics of the raw variables after join, including missing-value counts."
+
+skim(company_data_2023) |> # better version of summary as a table
+    yank("numeric") |> # skim() gives back object with multiple tables, only the numeric one is needed
+    select(
+        skim_variable,
+        n_missing,
+        complete_rate,
+        mean,
+        sd
+    ) |>
+    rename(
+        "Variable" = skim_variable,
+        "NA's" = n_missing,
+        "!NA Rate" = complete_rate,
+        "Mean" = mean,
+        "SD" = sd
+    ) |>
+    knitr::kable(
+        digits = 2,
+        format.args = list(
+            big.mark = ",",
+            scientific = FALSE
+            )
+        )
+```
+
+After the join has been performed, a pattern is evident in the variables joined from the sector data. In every case, data is missing for over 1,000 companies. The next step checks whether the join was flawed.
+
+```{r}
+#| label: "join-check-sector-data"
+
+missing_tickers <- company_data_2023 |>
+    filter(is.na(beta)) |>
+    pull(ticker_clean)
+
+sector_tickers <- sector_data |>
+    pull(ticker_clean)
+
+sum(missing_tickers %in% sector_tickers)
+```
+
+After isolating the missing `beta`-tickers and cross-referencing them with the original dataset, there is something to consider: the tickers were not included in the dataset from the start, and the join was executed correctly. This fits to the earlier result that the two datasets being joined contained different tickers, and only the intersection was joined.
+
+## Feature Engineering
+
+```{r}
+#| label: "variable-description"
+#| tbl-cap: "Description of the ratio variables."
+
+tibble::tribble(
+    ~Variable, ~Description,
+    "log_assets", "Log of total assets. Size proxy that reduces strong right-skewness of asset values.",
+    "cash_assets", "Cash and cash equivalents divided by total assets. The target variable, measuring liquidity relative to firm size.",
+    "roa", "Return on assets (net income / assets). Profitability relative to firm size.",
+    "leverage", "Total liabilities / assets. The firm's debt burden.",
+    "revenue_assets", "Revenue / Assets. Asset turnover as measurement how efficiently assets generate sales.",
+    "current_ratio", "Current assets / current liabilities. Short-term liquidity.",
+    "invest_cf_assets", "Investing cash flow / assets. Investing activity relative to firm size.",
+    "fin_cf_assets", "Financing cash flow / assets. Financing activity relative to firm size.",
+    "depr_assets", "Depreciation and amortization / assets. Value to get an estimate for capital intensity.",
+    "rd_assets", "R&D expense / assets. Research intensity.",
+    "op_margin", "Operating income / revenues. Operational efficiency.",
+    "beta", "Sector beta from Damodaran. Systematic risk of the firm's industry.",
+    "pbv", "Sector price-to-book ratio. Market valuation relative to book value.",
+    "institutional_holdings", "Share of the industry held by institutional investors.",
+    "insider_holdings", "Share of the industry held by company insiders."
+) |>
+knitr::kable()
+```
+
+The problem with financial figures is that they are difficult to compare unless the effects of scale are factored out. To address this, the aim is to find a method that normalizes certain variables based on the size of the company.
+
+In the next step, the ratios mentioned above are calculated.
+
+```{r}
+#| label: "compute-variables"
+
+company_data_2023 <- company_data_2023 |>
+    mutate(
+        log_assets = log(Assets),
+        cash_assets = CashAndCashEquivalentsAtCarryingValue / Assets,
+        roa = NetIncomeLoss / Assets,
+        leverage = Liabilities / Assets,
+        # !0 because division / 0 creates Inf, 0/0 as example creates NA, so no filter for that
+        current_ratio = ifelse(
+            LiabilitiesCurrent != 0,
+            AssetsCurrent / LiabilitiesCurrent,
+            NA
+        ),
+        revenue_assets = ifelse(
+            Assets != 0,
+            Revenues / Assets,
+            NA
+        ),
+        rd_assets = ifelse(
+            !is.na(ResearchAndDevelopmentExpense),
+            ResearchAndDevelopmentExpense / Assets,
+            0
+        ),
+        op_margin = ifelse(
+            Revenues != 0,
+            OperatingIncomeLoss / Revenues,
+            NA
+        ),
+        invest_cf_assets = ifelse(
+            Assets != 0,
+            NetCashProvidedByUsedInInvestingActivities / Assets,
+            NA
+        ),
+        fin_cf_assets = ifelse(
+            Assets != 0,
+            NetCashProvidedByUsedInFinancingActivities / Assets,
+            NA
+        ),
+        depr_assets = ifelse(
+            Assets != 0,
+            DepreciationDepletionAndAmortization / Assets,
+            NA
+        )
+    ) |>
+    filter(
+        is.finite(log_assets),
+        is.finite(cash_assets)
+    )
+
+n_distinct(company_data_2023$ticker_clean)
+```
+
+It should be mentioned that the calculation for `rd_assets` is only an assumption. The absence of research and development expenses as a figure in the SEC data might be because a firm does not have such expenses or  there are other reasons like the different name tagging of these expenses. Therefore, the assumption that `NA` values should be set to zero here must be interpreted carefully. In any case, this can prevent the deletion of multiple companies. Research and development are, logically, a driver for high cash positions.
+
+Furthermore it must be stated that `AssetsCurrent` as the numerator of `current_ratio` has cash as a component so there is a dependency by design between `cash_assets` and `current_ratio`. In the correlation matrix later on, this can be seen. Because `AssetsCurrent` is a standalone position and is available at the time of reporting this variable is kept.
+
+Since the `cash_assets` ratio is to be predicted, an additional constraint must be applied. Given that cash holdings cannot exceed total assets, a filter must be implemented to remove company entries where cash holdings exceed total assets.
+
+First, it should be determined how many companies this applies to.
+
+```{r}
+#| label: "cash-filter-check"
+
+company_data_2023 |>
+    filter(cash_assets < 0 | cash_assets > 1) |>
+    nrow()
+```
+
+These rows are removed in the next step.
+
+```{r}
+#| label: "cash-filter"
+
+company_data_2023 <- company_data_2023 |>
+    filter(cash_assets > 0 & cash_assets < 1)
+```
+
+```{r}
+#| label: "overview-summary-with-ratios"
+#| tbl-cap: "Distribution of the computed ratios with extreme minimum and maximum values."
+
+test_sum_company_data_2023 <- company_data_2023 |>
+    select(
+        cash_assets,
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets,
+        beta,
+        pbv,
+        institutional_holdings,
+        insider_holdings
+    )
+
+skim(test_sum_company_data_2023) |>
+    yank("numeric") |>
+    select(
+        skim_variable,
+        n_missing,
+        mean,
+        sd,
+        p0,
+        p25,
+        p75,
+        p100,
+        hist
+    ) |>
+    rename(
+        "Variable" = skim_variable,
+        "NA's" = n_missing,
+        "Mean" = mean,
+        "SD" = sd,
+        "Min" = p0,
+        "Q1" = p25,
+        "Q3" = p75,
+        "Max" = p100,
+        "Hist" = hist
+    ) |>
+    knitr::kable(
+        digits = 2,
+        format.args = list(
+            big.mark = ",",
+            scientific = FALSE
+            )
+        )
+```
+
+A look at the table reveals that the distributions across the quartiles are explainable. However, individual outliers skew the ratios. Extremely small denominators, which are economically unrealistic, distort the overall picture. However, these are addressed only at a later stage, as data leakage would otherwise occur if the data distribution were taken into account. There are also values that are impossible by definition. These are removed in the next step.
+
+Five ratios stand out here:
+
+1.  `revenue_assets`
+2.  `depr_assets`
+3.  `rd_assets`
+4.  `current_ratio`
+5.  `leverage`
+
+Based on the definition of the balance sheet items, these cannot take on negative values. Negative values arise when either the numerator or the denominator is negative. However, the row-wise filtering steps from before removed undefined negative logarithmic assets, meaning that the negative sign of the ratios stems from the numerators.
+
+Revenues cannot be negative, just as depreciation and research and development expenses cannot be. Liabilities in the `current_ratio` and `leverage` are not negative either. A filter is thus applied. As Chambers et al. note, such values are termed "non-representative outliers", meaning errors that arise during data collection. In a financial context, other potentially valid values are referred to as "representative outliers" and should be examined more closely Cf. [@chambers_winsorization_2000, 1]. The deletion of the data that is not possible by definition is therefore carried out.
+
+```{r}
+#| label: "filter-impossible-values"
+
+# before
+
+nrow(company_data_2023)
+
+# filter
+
+company_data_2023 |>
+    filter(
+        revenue_assets >= 0,
+        depr_assets >= 0,
+        rd_assets >= 0,
+        current_ratio >= 0,
+        leverage >= 0
+    ) |>
+    nrow()
+```
+
+Given that over 700 fall under this filter, one must ask whether this is truly due solely to negative ratios. Since this filter also removes `NA` values, the next step is to examine how many values remain if `NA` values are not filtered out.
+
+```{r}
+#| label: "filter-impossible-values-wo-na"
+
+company_data_2023 |>
+    filter(
+        is.na(revenue_assets) | revenue_assets >= 0,
+        is.na(depr_assets) | depr_assets >= 0,
+        is.na(rd_assets) | rd_assets >= 0,
+        is.na(current_ratio) | current_ratio >= 0,
+        is.na(leverage) | leverage >= 0
+    ) |>
+    nrow()
+```
+
+A substantial number of companies remain. This assumption is also shown by the summary table. Furthermore, it must now be determined how to handle these values. Only companies with complete data for all entries will be used for further analysis. Additionally, the extent to which structural data gaps regarding the companies - specifically within the sector data - affect the sample size is being examined.
+
+```{r}
+#| label: "final-impossible-values-filter"
+
+company_data_2023 <- company_data_2023 |>
+    filter(
+        revenue_assets >= 0,
+        depr_assets >= 0,
+        rd_assets >= 0,
+        current_ratio >= 0,
+        leverage >= 0
+    )
+```
+
+```{r}
+#| label: "sample-size-check"
+
+nrow(company_data_2023)
+
+company_data_2023 |>
+    drop_na(
+        cash_assets,
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets
+    ) |>
+    nrow()
+
+company_data_2023 |>
+    drop_na(
+        beta,
+        pbv,
+        institutional_holdings,
+        insider_holdings
+    ) |>
+    nrow()
+
+company_data_2023 |>
+    drop_na(
+        cash_assets,
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets,
+        beta,
+        pbv,
+        institutional_holdings,
+        insider_holdings
+    ) |>
+    nrow()
+```
+
+Sector data account for the majority of the missing firms. Since this is a structural issue, these cases are now being removed from the dataset to increase the sample size. 
+
+```{r}
+#| label: "drop-nas"
+
+company_data_2023 <- company_data_2023 |>
+    drop_na(
+        cash_assets,
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets
+    ) |>
+    select(
+        -beta,
+        -pbv,
+        -institutional_holdings,
+        -insider_holdings
+    )
+
+nrow(company_data_2023)
+```
+
+A total of 2,876 comapnies, each possessing all the variables, a solid foundation for an in-depth analysis is established.
+
+# Exploration
+
+## Univariate & Bivariate Visuals
+
+```{r}
+#| label: "histogram-cash-assets"
+#| fig-cap: "Distribution of the cash-to-assets ratio across all firms."
+
+ggplot() +
+    geom_histogram(
+        data = company_data_2023,
+        aes(x = cash_assets),
+        bins = 50,
+        fill = "black",
+        color = "white"
+    ) +
+    theme_minimal() +
+    labs(
+        x = "cash/assets",
+        y = "number of firms"
+    )
+```
+
+There is a strong right-skewness with the majority of the firms holding 25% assets in relation to their assets or less, supporting the assumption that cash might not be the most suitable investment opportunity. 
+
+```{r}
+#| label: "cash-assets-ratio-comparison"
+#| fig-cap: "Cash-to-assets ratio against total assets (left) and log-transformed assets (right)."
+
+assets_cash_plot <- ggplot() +
+    geom_bin2d(
+        data = company_data_2023,
+        aes(
+            x = Assets,
+            y = cash_assets
+        ),
+        bins = 80
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    labs(
+        y = "cash/assets",
+        x = "Assets"
+    ) +
+    theme_minimal()
+
+log_assets_cash_plot <- ggplot() +
+    geom_bin2d(
+        data = company_data_2023,
+        aes(
+            x = log_assets,
+            y = cash_assets
+        ),
+        bins = 80
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    labs(
+        y = "cash/assets",
+        x = "log assets"
+    ) +
+    theme_minimal()
+
+assets_cash_plot + log_assets_cash_plot
+```
+
+In the left plot all firms stick to the left with a few of them on the right on the x-axis. Because of this distribution there is no structure one  might see because of the extreme right skewness. Some big companies dominate over the smaller ones in terms of `Assets`. After a log-transformation the observations are spread evenly around the x-axis, approximating a symmetrical distribution. Because of this transformation, it can be approximated that with higher assets, companies tend to hold less cash relative to their company size.
+
+Since many variables share the same denominator `Assets` for normalization, it makes sense to examine their correlations. So it has to be checked before the modelling if they measure the same or if they deliver new information. Redundancy might be an argument for a PCA later on.
+
+```{r}
+#| label: "correlation-matrix"
+#| fig-cap: "Correlation matrix of the balance-sheet and cash flow ratios before capping extreme values."
+#| warning: false
+
+corr_matrix_clean <- company_data_2023 |>
+    select(
+        cash_assets, log_assets, roa, leverage,
+        current_ratio, revenue_assets, rd_assets,
+        op_margin, invest_cf_assets, fin_cf_assets, depr_assets
+    ) |>
+    cor(use = "complete.obs")
+
+ggcorrplot(
+    corr_matrix_clean,
+    lab = TRUE,
+    lab_size = 2.5,
+    ggtheme = theme_minimal()
+)
+```
+
+One can see that there are many coefficients being zero or close to it although a relationship would be expected. This gets underlined by the relationship between `cash_assets` and `current_ratio`. However, the previously mentioned relationship by design is not evident here. Only a correlation of 0.01 is shown, which does not seem realistic. Due to squared deviation, which is included in the correlation calculation, outliers are given a very high weight. Extreme values that do not arise due to economic reasons, such as misclassifications, change the picture alot. These occur, for example, when companies report figures in full instead of in thousands. It is possible that the algorithm used by the author of the SEC data harmonization overlooked certain values. This will now be visualized.
+
+```{r}
+#| label: "comparison-cap-wo-cap"
+#| fig-cap: "Return on assets against the cash-to-assets ratio: unclipped (left) versus clipped to [-1, 1] (right)."
+
+clipping_test <- company_data_2023 |>
+    mutate(
+        roa = pmin( # if roa is bigger than 1 then it gives back 1, is it smaller then it gives back its original value
+            pmax( # if roa is bigger than -1, the function gives back its original value, if roa is smaller than -1 the function gives back -1
+                roa,
+                -1
+            ),
+            1
+        )
+    )
+
+# raw plot
+
+plot_roa_raw <- ggplot() +
+    geom_bin2d(
+        data = company_data_2023,
+        aes(
+            x = roa,
+            y = cash_assets
+        ),
+        bins = 80
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    labs(
+        y = "cash/assets",
+        x = "roa (unclipped)"
+    ) +
+    theme_minimal()
+
+# clipped plot
+
+plot_roa_clipped <- ggplot() +
+    geom_bin2d(
+        data = clipping_test,
+        aes(
+            x = roa,
+            y = cash_assets
+        ),
+        bins = 80
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    labs(
+        y = "cash/assets",
+        x = "roa (clipped [-1, 1])"
+    ) +
+    theme_minimal()
+
+plot_roa_raw + plot_roa_clipped
+```
+
+This plot shows that the data in the left plot is represented by a vertical line close to zero. The scale goes down to -80 with values that appear highly unrealistic. On the right side, however, the outliers above the normal range of [-1, 1] have been clipped to the two outer values of 1 and -1. This reveals the data structure.
+
+Instead of using limits dependent on the percentiles of the distribution to handle outliers, as in Winsorization, fixed limits are used in this case. This is to prevent data leakage. Winsorization, a generally accepted logic in the financial context for outlier handling, would normally be performed after the train-test split. However, since only a relatively small sample size is available, group-independent maximum and minimum values are used.
+
+As Nyitrai and Virág point out, deleting outliers is not a sensible option, as they reflect a part of reality. They further state that these values should be kept in the dataset after processing. They emphasize the importance of this when there is a limited number of observations, which is the case here Cf. [@nyitrai_effects_2019, 36].
+
+In this case, limits are now set to cap extreme values should they exceed or fall below a certain threshold. The following variables were selected for this purpose:
+
+1.  `roa`
+    -   Profit or loss cannot reasonably exceed assets. \[-1, 1\]
+2.  `leverage`
+    -   Companies with debts three times their assets are already considered highly vulnerable. Anything beyond that could be considered an error in the data. \[0, 3\]
+3.  `current_ratio`
+    -   For operating companies, having ten times their short-term liabilities covered is considered rather unrealistic. \[0, 10\]
+4.  `revenue_assets`
+    -   For most firms, revenue does not exceed a multiple of their assets. Therefore, a limit is set at 8. \[0, 8\]
+5.  `rd_assets`
+    -   Research expenditures can be particularly high for companies operating on the research sector, such as biotech companies. \[0, 1\]
+6.  `op_margin`
+    -   With small revenue figures in the denominator, the ratio can break out in both directions. For this reason, a limit is set at -3 and 3. \[-3, 3\]
+7.  `invest_cf_assets`
+    -   An investement that exceeds one's own assets is very unusual and occurs in extreme cases only in takeovers. \[-1, 1\]
+8.  `fin_cf_assets`
+    -   The cash flow required to pay off debts or obtain loans rarely exceeds the company's own assets. \[-1, 1\]
+9.  `depr_assets`
+    -   Depreciations exceeding the company's value is not possible. \[0, 1\]
+
+Furthermore, it should be mentioned that these bounds were created purely for economic reasons and were not derived from the percentiles of the overall distribution, as Winsorization would do. Applying these bounds to the data does not cause data leakage because they are chosen independently of the train/test split.
+
+```{r}
+#| label: "clip-data-with-function"
+
+clip <- function(
+    x,
+    lower,
+    upper
+) {
+    return(
+        pmin(
+            pmax(
+                x,
+                lower
+            ),
+            upper
+        )
+    )
+}
+
+company_data_2023 <- company_data_2023 |>
+    mutate(
+        roa = clip(roa, -1, 1),
+        leverage = clip(leverage, 0, 3),
+        current_ratio = clip(current_ratio, 0, 10),
+        revenue_assets = clip(revenue_assets, 0, 8),
+        rd_assets = clip(rd_assets, 0, 1),
+        op_margin = clip(op_margin, -3, 3),
+        invest_cf_assets = clip(invest_cf_assets, -1, 1),
+        fin_cf_assets = clip(fin_cf_assets, -1, 1),
+        depr_assets = clip(depr_assets, 0, 1)
+    )
+```
+
+```{r}
+#| label: "fig-correlation-matrix-filtered"
+#| fig-cap: "Correlation matrix of the ratios after capping extreme values to fixed bounds."
+
+corr_matrix_clean <- company_data_2023 |>
+    select(
+        cash_assets, log_assets, roa, leverage,
+        current_ratio, revenue_assets, rd_assets,
+        op_margin, invest_cf_assets, fin_cf_assets, depr_assets
+    ) |>
+    cor(use = "complete.obs")
+
+ggcorrplot(
+    corr_matrix_clean,
+    lab = TRUE,
+    lab_size = 2.5,
+    ggtheme = theme_minimal()
+)
+```
+
+It now becomes visible that the correlations are changing fundamentally. For instance, the one between `roa` and `op_margin`. A correlation that was effectively non-existent at 0.02 has shifted to 0.73, as the relationship had previously been obscured by outliers. Since both are profitability indicators, a correlation is expected. A relationship between `cash_assets` and `roa` is also now evident. Furthermore, some correlations have weakened, such as the one between `roa` and `leverage`. Also the correlation by design between `current_ratio` and `cash_assets` becomes visible with 0.43.
+
+# Modelling
+
+## Setup
+
+Now the setup is being prepared to model the data. For this, a cross-validation is performed, for which the dataset is first divided into 20% test data and 80% training data.
+
+```{r}
+#| label: "modelling-setup"
+
+model_data <- company_data_2023 |>
+    select(
+        cash_assets,
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets
+    ) |>
+    drop_na()
+```
+
+```{r}
+#| label: "train-test-split"
+
+set.seed(12345)
+
+training_sample <- sample(
+    nrow(model_data),
+    floor( # takes the fraction and rounds to the nearest integer value below because sample() cant take doubles
+        nrow(model_data) * 0.8 # takes 80 percent of the data for training
+    )
+)
+
+training_data <- model_data |>
+    slice(training_sample)
+
+test_data <- model_data |>
+    slice(-training_sample)
+```
+
+For the following models, a repeated cross-validation is performed with 5 repeats and 5 folds. These repeats reduce the risk that the CV-RMSE is based only on a single fold split. With 5 folds and 5 repeats, a total of 25 RMSE values are obtained, which are averaged for each paramter combination. 
+
+```{r}
+#| label: "cv-control"
+
+train_control_cv <- trainControl(
+    method = "repeatedcv",
+    number = 5,
+    repeats = 5
+)
+```
+
+The next step is to create a function to calculate the Train RMSE and finally the Test RMSE throughout the coursework.
+
+```{r}
+#| label: "rmse-calculation"
+
+rmse <- function(
+    real,
+    predicted
+) {
+    return(
+        sqrt(mean(
+            (real - predicted)^2
+        ))
+    )
+}
+```
+
+```{r}
+#| label: "table-for-results"
+
+results_table <- tibble(
+    model = character(),
+    pca = character(),
+    rmse_train = double(),
+    rmse_cv = double(),
+    fit = list()
+)
+```
+
+# Model 1 & 2
+
+Now, two linear models with identical inputs are compared. The OLS model serves as the baseline to see if an elastic net, as a regularization alternative, can reduce the CV-RMSE.
+
+## OLS
+
+```{r}
+#| label: "model-ols"
+
+set.seed(12345)
+
+fit_ols <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "lm",
+    preProcess = c(
+        "center",
+        "scale"
+    ),
+    trControl = train_control_cv
+)
+```
+
+```{r}
+#| label: "results-ols"
+#| tbl-cap: "The RMSE Train and the RMSE CV of the OLS Model."
+
+rmse_fit_ols <- rmse(
+    training_data$cash_assets,
+    predict( # predict() used to use the trained model on the train data to get the in sample RMSE
+        fit_ols,
+        training_data
+    )
+)
+
+rmse_ols_cv <- min(fit_ols$results$RMSE) # extracting the CV-RMSE
+
+results_table <- results_table |> # store results in comparison table
+    add_row(
+        model = "OLS",
+        pca = "no",
+        rmse_train = rmse_fit_ols,
+        rmse_cv = rmse_ols_cv,
+        fit = list(fit_ols)
+    )
+
+tibble( # give out the results in a table
+    rmse_fit_ols,
+    rmse_ols_cv
+) |>
+rename(
+    "RMSE OLS Train" = rmse_fit_ols,
+    "RMSE OLS CV" = rmse_ols_cv
+) |>
+knitr::kable()
+```
+
+The Train RMSE and the CV-RMSE are very similar, with only a small difference between them. This indicates that the variance is relatively low. This could be an indicator that the regularization by the subsequent elastic net has little effect.
+
+## Elastic Net
+
+The elastic net is used to apply ridge and lasso regression. The optimal distribution of both parameters over the alpha value is then determined. The benefit of the elastic net is intended to improve out-of-sample performance by reducing or removing coefficients through penalties. The elastic net chooses through the earlier introduced alpha value how much these penalties influence the error and how to which extent through the lambda parameter. Because there is a heuristic on how the lambda should be chosen, and this also determines how good the regularization is, the `glmnet()` function of the `glmnet` package is used to find the best lambda values for both penalties with their respective alpha values.
+`Glmnet` searches the data for the best lambda values. For this, it needs scaled values. Each Ridge/Lasso mix is tested on 0.1 increments across the alpha value using a loop. Once `glmnet` receives the values, it searches for the minimum lambda value that pushes all coefficients towards zero. Then, a descending logarithmically distributed sequence of 25 values is created.
+
+```{r}
+#| label: "custom-grid"
+
+X_scaled <- training_data |>
+    select(
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets
+    ) |>
+    as.matrix() |>
+    scale()
+
+y_vector <- training_data$cash_assets
+
+alpha <- seq(
+    0,
+    1,
+    by = 0.1
+)
+
+custom_grid <- tibble()
+
+for(a in alpha) {
+    fit <- glmnet(
+        x = X_scaled,
+        y = y_vector,
+        alpha = a,
+        nlambda = 25
+    )
+
+    sub_grid <- tibble(
+        alpha = a,
+        lambda = fit$lambda
+    )
+
+    custom_grid <- bind_rows(
+        custom_grid,
+        sub_grid
+    )
+}
+```
+
+One could argue that the `custom_grid` function is already data leakage because the whole `training_data` gets scaled without folds to find the respective lambdas for the elastic net. This does not hold because these info is only for the precalculation to find the lambdas that have the right scale for the respective alpha distribution. The final calculation scales the variables inside the folds. The assumption that the lambda distribution for the respective alphas inside the folds approximates the distribution calculated with `glmnet` on the whole training data holds.
+
+```{r}
+#| label: "model-elastic-net"
+#| tbl-cap: "The best tune for the Elastic Net."
+#| warning: false
+
+set.seed(12345)
+
+fit_elastic_net <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "glmnet",
+    preProcess = c(
+        "center",
+        "scale"
+    ),
+    trControl = train_control_cv,
+    tuneGrid = as.data.frame(custom_grid)
+)
+
+fit_elastic_net$bestTune |>
+    rename(
+        "Alpha" = alpha,
+        "Lambda" = lambda
+    ) |>
+    knitr::kable()
+```
+
+The best fit is a small alpha and a small lambda, resulting in a model that does not want to remove variables.
+
+```{r}
+#| label: "results-enet-elastic"
+#| tbl-cap: "The RMSE Train and the RMSE CV of the ENET Model."
+
+rmse_fit_elastic_net <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_elastic_net,
+        training_data
+    )
+)
+
+rmse_elastic_net_cv  <- min(fit_elastic_net$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Elastic Net",
+        pca = "no",
+        rmse_train = rmse_fit_elastic_net,
+        rmse_cv = rmse_elastic_net_cv,
+        fit = list(fit_elastic_net)
+    )
+
+tibble(
+    rmse_fit_elastic_net,
+    rmse_elastic_net_cv
+) |>
+rename(
+    "RMSE ENET Elastic Train" = rmse_fit_elastic_net,
+    "RMSE ENET Elastic CV" = rmse_elastic_net_cv
+) |>
+knitr::kable()
+```
+
+Because the lambda is extremely small, the elastic net is in general just a linear model. This can be underlined by comparing the results to the OLS-model.
+
+```{r}
+#| label: "results-enet-comparison"
+#| tbl-cap: "Comparison of the Errors for OLS and ENET Grids."
+
+enet_results <- fit_elastic_net$results
+
+tibble(
+    "RMSE Null / max lambda" = max(enet_results$RMSE),
+    "RMSE OLS (CV)" = rmse_ols_cv,
+    "RMSE Elastic Net (optimal lambda & alpha)" = min(enet_results$RMSE)
+) |>
+knitr::kable()
+```
+
+Across the entire grid, the CV-RMSE ranges from 0.190 to 0.151. The elastic net, in its optimal form, is almost identical to the OLS model, meaning that regularization does not improve the linear model. With shrinkage, the model actually deteriorates towards a null model.
+
+```{r}
+#| label: "lineplot-enet"
+#| fig-cap: "Hyperparameter-Combinations of the Elastic Net. There is the CV-RMSE on the y-Axis and the Regularization-Parameter Lambda on the x-Axis for different Alpha-Combinations."
+
+ggplot(fit_elastic_net) +
+    scale_x_log10() +
+    theme_minimal()
+```
+
+The plot shows that for small lambdas the alphas behave largely the same, regardless of the alpha distribution or the penalty distribution. Lasso penalties underfit the model earlier because they eliminate coefficients, but because PCA shows that every variable has its importance (which will be shown later in the coursework), deleting variables underfits in a big manner.
+
+# Ensembles
+
+## Single Tree
+
+Next, a tree is trained using a custom grid consisting of ten different complexity parameters. Caret averages the CV-RMSE across all 25 folds for each cp-value and selects the cp with the smallest averaged CV-RMSE.
+
+```{r}
+#| label: "model-tree"
+
+set.seed(12345)
+
+custom_tree_grid <- expand.grid(
+    cp = c(
+        0.0001,
+        0.0005,
+        0.001,
+        0.003,
+        0.005,
+        0.0097,
+        0.02,
+        0.04,
+        0.06,
+        0.1
+    )
+)
+
+fit_tree <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "rpart",
+    trControl = train_control_cv,
+    tuneGrid = custom_tree_grid
+)
+```
+
+```{r}
+#| label: "results-tree"
+#| tbl-cap: "The RMSE Train and the CV RMSE of the Tree Model with the best respective cp-Parameter."
+
+rmse_fit_tree <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_tree,
+        training_data
+    )
+)
+
+rmse_tree_cv  <- min(fit_tree$results$RMSE) # search for the best CV-RMSE, the corresponding cp-value with fit_tree$bestTune
+
+results_table <- results_table |>
+    add_row(
+        model = "Single Tree",
+        pca = "no",
+        rmse_train = rmse_fit_tree,
+        rmse_cv = rmse_tree_cv,
+        fit = list(fit_tree)
+    )
+tibble(
+    rmse_fit_tree,
+    rmse_tree_cv,
+    fit_tree$bestTune # best hyperperparametercombination in this case only one (the cp-value)
+) |>
+rename(
+    "RMSE Tree Train" = rmse_fit_tree,
+    "RMSE Tree CV" = rmse_tree_cv,
+    "Complexity Parameter" = cp
+) |>
+knitr::kable()
+```
+
+With a Train RMSE of 0.133 and a meaned CV-RMSE of 0.158 over all 25 folds with the complexity parameter of 0.005 it can be said that the Train RMSE differs significantly from the CV-RMSE indicating an overfitting signal.
+
+```{r}
+#| label: "fig-tree-cp-tuning"
+#| fig-cap: "The visualization of the CV RMSE on the y-Axis in relation to the chosen Complexity Parameter."
+
+ggplot(fit_tree) +
+    scale_x_log10() +
+    annotate(
+        "point",
+        x = fit_tree$bestTune$cp,
+        y = min(fit_tree$results$RMSE),
+        color = "red",
+        size = 3
+    ) +
+    labs(
+        x = "Complexity Parameter (cp) (log)",
+        y = "CV-RMSE"
+    ) +
+    theme_minimal()
+```
+
+The red dot marks the RMSE minimum with the optimal cp parameter. Underfitting with a strong bias becomes visible for high cp parameters, and overfitting with high variance for lower cp values. The position of the dot in the middle of the log-scaled axis indicates that the grid for cp-tuning was chosen efficiently. There is no declining CV-RMSE at the end of the plot that would indicate that there might be smaller meaned CV-RMSE values with increasing or decreasing cp-values that the grid did not show.
+The final outcome indicates that a single tree is not a good model for this relationship. Ensembles like a GBM or a Random Forest that mean over many trees could reduce this variance in overfitting.
+
+## Bagging / Random Forest
+
+A bagging or random forest model is now used to address the variance problem of individual trees. This is achieved by averaging the outcomes of many large trees. There is a fixed number of observations that a random forest can sample with replacement. Therefore, there is an out-of-bag sample, which approximates one-third of the data. This sample can later be used to determine the variable importance. The `mtry` parameter determines the number of variables a tree can use within a random forest model. Setting `mtry` to 4, meaning that 4 variables are selected for each tree split, prevent correlation between the trees. A grid is created that tests logical possiblities for `mtry` values from 2 to 6 to save computation time. The number of trees determines how many are averaged for variance reduction.
+
+```{r}
+#| label: "model-rf"
+#| cache: true
+#| tbl-cap: "The most optimal number of Variables for the Random Forest Model."
+
+set.seed(12345)
+
+rf_grid <- expand.grid(
+    mtry = 2:6
+)
+
+fit_rf <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "rf",
+    trControl = train_control_cv,
+    tuneGrid = rf_grid,
+    ntree = 500, # number of trees
+    importance = TRUE
+)
+
+fit_rf$bestTune |>
+    knitr::kable()
+```
+
+The result shows that the optimal number of variables is 4, with `mtry = 4`.
+
+```{r}
+#| label: "results-rf"
+#| tbl-cap: "The RMSE Train and the RMSE CV of the Random Forest Model."
+
+rmse_fit_rf <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_rf,
+        training_data
+    )
+)
+
+rmse_rf_cv  <- min(fit_rf$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Random Forest",
+        pca = "no",
+        rmse_train = rmse_fit_rf,
+        rmse_cv = rmse_rf_cv,
+        fit = list(fit_rf)
+    )
+
+tibble(
+    rmse_fit_rf,
+    rmse_rf_cv
+) |>
+rename(
+    "RMSE Random Forest Train" = rmse_fit_rf,
+    "RMSE Random Forest CV" = rmse_rf_cv
+) |>
+knitr::kable()
+```
+
+The is a very low Train RMSE because the rf-Model adapts very well to the train data. However, the CV-RMSE is still better compared to the other models. The good CV-RMSE is justified by the fact that the random forest can adapt very well to the non-linear relationships and interactions of this financial data, which linear models cannot. Averaging over many trees thus eliminates the instability of a single tree.
+
+```{r}
+#| label: "fig-random-forest"
+#| fig-cap: "The CV RMSE in relation to the number of Variables a Random Forest Model uses."
+
+ggplot(fit_rf) +
+    scale_x_continuous(
+        breaks = 2:6
+    ) +
+    annotate(
+        "point",
+        x = fit_rf$bestTune$mtry,
+        y = min(fit_rf$results$RMSE),
+        color = "red",
+        size = 3
+    ) +
+    labs(
+        x = "Number of Randomly Selected Predictors",
+        y = "CV-RMSE"
+    ) +
+    theme_minimal()
+```
+
+Mtry with four is the best option. A grid size of 2 to 6 was chosen because this saves processing time. Theoretically, a grid size of 1 to 10 could also have been chosen, but this was omitted because the CV-RMSE increased in both directions.
+
+## Boosting
+
+The boosting model builds the trees sequentially to minimize the residuals of the previous trees with a certain shrinkage rate that determines how strongly the model adapts. This could potentially decrease bias problems. A grid is created to test for possible hyperparameters.
+
+```{r}
+#| label: "model-gbm"
+#| tbl-cap: "The best Hyperparameters for the GBM Model of the respective grid."
+
+set.seed(12345)
+
+gbm_grid <- expand.grid(
+    interaction.depth = 1:5,  # maximum number of splits per path from the root to a leaf
+    shrinkage = c( # learning rate higher number means faster adaptation but also potentially more overfitting
+        0.1,
+        0.01
+        ),
+    n.minobsinnode = c( # minimum of observations per node
+        10,
+        20
+        ),
+    n.trees = c(
+        500,
+        1000,
+        1500,
+        2000
+        )
+)
+
+fit_gbm <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "gbm",
+    trControl = train_control_cv,
+    tuneGrid = gbm_grid,
+    verbose = FALSE
+)
+
+fit_gbm$bestTune |>
+    rename(
+        "Number of Trees" = n.trees,
+        "Interaction Depth" = interaction.depth,
+        "Shrinkage" = shrinkage,
+        "Number of min. Obs. in Node" = n.minobsinnode
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-gbm"
+#| tbl-cap: "The RMSE Train and the CV RMSE of the GBM Model."
+
+rmse_fit_gbm <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_gbm,
+        training_data
+    )
+)
+
+rmse_gbm_cv  <- min(fit_gbm$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "GBM",
+        pca = "no",
+        rmse_train = rmse_fit_gbm,
+        rmse_cv = rmse_gbm_cv,
+        fit = list(fit_gbm)
+    )
+
+tibble(
+    rmse_fit_gbm,
+    rmse_gbm_cv
+) |>
+rename(
+    "RMSE GBM Train" = rmse_fit_gbm,
+    "RMSE GBM CV" = rmse_gbm_cv
+) |>
+knitr::kable()
+```
+
+```{r}
+#| label: "gbm-plot"
+#| fig-cap: "The visualization of the Hyperparameter-Tuning of the GBM Model."
+
+ggplot(fit_gbm) +
+    theme_minimal()
+```
+
+This shows the combinations of tree depth and the number of trees delivering the minimum CV-RMSE. It becomes clear that deeper trees can capture better interaction terms but there seems to be a plateau where there is no significant improvement with more trees. The plot also shows that the previously mentioned overfitting potential becomes visible at a shrinkage rate of 0.1. The models begin to degrade at a tree depth of 3. Random forest models and GBM both have a relatively low Train RMSE indicating that both share the power to model non linearity but in case of the CV-RMSE the GBM performs better.
+
+## Neural Network
+
+Now a Neural Network with one hidden layer is applied, which is tested on 3 sizes with different numbers of neurons and 6 decay values with an L2 parameter for regularization to prevent potential overfitting. Linout is set to `TRUE` to get a regression, with centering and scaling that a scale of one variable does not dominate the others with its respective weights.
+
+```{r}
+#| label: "model-nn"
+#| tbl-cap: "The best Size and Decay for a Neural Network Model."
+
+set.seed(12345)
+
+nn_grid <- expand.grid(
+    size = c( # number of neurons
+        3,
+        8,
+        16
+    ),
+    decay = c( # weight decay (L2)
+        0,
+        0.01,
+        0.1,
+        0.15,
+        0.2,
+        0.25
+    )
+)
+
+fit_nn <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "nnet",
+    preProcess = c(
+        "center",
+        "scale"
+    ),
+    trControl = train_control_cv,
+    tuneGrid = nn_grid,
+    linout = TRUE,
+    trace = FALSE, # no training output
+    maxit = 1000 # training iterations
+)
+
+fit_nn$bestTune |>
+    rename(
+        "Size" = size,
+        "Decay" = decay
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-nn"
+#| tbl-cap: "The RMSE Train and the CV RMSE of the Neural Network Model."
+
+rmse_fit_nn <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_nn,
+        training_data
+    )
+)
+
+rmse_nn_cv  <- min(fit_nn$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Neural Network",
+        pca = "no",
+        rmse_train = rmse_fit_nn,
+        rmse_cv = rmse_nn_cv,
+        fit = list(fit_nn)
+    )
+
+tibble(
+    rmse_fit_nn,
+    rmse_nn_cv
+) |>
+rename(
+    "RMSE Neural Network Train" = rmse_fit_nn,
+    "RMSE Neural Network CV" = rmse_nn_cv
+) |>
+knitr::kable()
+```
+
+The neural net can capture non linear dependencies but it has simply not enough observations to beat a model like GBM.
+
+```{r}
+#| label: "plot-nn"
+#| fig-cap: "Neural Network Model visualization with different hyperparameters."
+
+ggplot(
+    fit_nn
+    ) +
+    theme_minimal()
+```
+
+For a model with 16 neurons, the model, without decay, attempts to learn the entire model with all its noise, resulting in immense overfitting. Since there is not only a linear model, as in ENET, for example, L2 regularization can prevent this immense overfitting through the decay parameter.
+
+# Model Comparison
+
+```{r}
+#| label: "tbl-comparison-table-no-pca"
+#| tbl-cap: "Comparison of the model performance without PCA."
+
+results_table |>
+    filter(pca == "no") |>
+    arrange(rmse_cv) |>
+    select(-fit) |>
+    rename(
+        "Model" = model,
+        "PCA" = pca,
+        "Train RMSE" = rmse_train,
+        "CV-RMSE" = rmse_cv
+    ) |>
+    knitr::kable()
+```
+
+Looking at @tbl-comparison-table-no-pca, it is noticeable that non-linear ensembles or the neural network perform better than the linear models. The single tree in this comparison overfitted too much and has too much variance against unseen data, which is why it performs the worst.
+
+```{r}
+#| label: "comparison-no-pca"
+#| fig-cap: "Visualization of the model performance without PCA."
+
+resamples_no_pca <- resamples(
+    list(
+        OLS = fit_ols,
+        ENET = fit_elastic_net,
+        Tree = fit_tree,
+        RF = fit_rf,
+        GBM = fit_gbm,
+        NN = fit_nn
+    )
+)
+
+ggplot(
+    data = resamples_no_pca,
+    metric = "RMSE"
+    ) +
+    labs(
+        x = "Model",
+        y = "CV RMSE"
+    ) +
+    theme_minimal()
+```
+
+Trees perform better than linear models because financial data can have non-linear relationships with interaction terms. There are various variables representing point-in-time values, such as `log_assets` or `leverage`, but there are also flow variables like `invest_cf_assets` or `revenue_assets`, which depend on the numerator. If a cash flow is in the numerator it is a flow variable. There is an interaction; for example, a financing cash flow could only increase the cash if it wasn't reinvested in the same year. Therefore, the effect of financing values ​​depends on investment values. Thus, there is an interaction term. Trees would perform additively over dependent splits.
+
+# PCA
+
+The existing models were trained with all variables and yielded relatively good results. Now, it is tested whether a dimensionality reduction can be implemented that produces similarly good results. This could show the problem mentioned before of many variables carrying the same denominator `Assets` and thus mechanically redundant information. The next step will be to test how many variables are needed to explain 90% of the datasets variance.
+
+```{r}
+#| label: "fig-pca-fit"
+#| fig-cap: "The visualization of the Principal Components and their portion explaining the variance."
+
+pca_fit <- prcomp(
+    training_data |>
+        select(
+        log_assets,
+        roa,
+        leverage,
+        current_ratio,
+        revenue_assets,
+        rd_assets,
+        op_margin,
+        invest_cf_assets,
+        fin_cf_assets,
+        depr_assets
+        ),
+        center = TRUE,
+        scale. = TRUE
+)
+
+variance_explained <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+
+fviz_eig(
+    pca_fit,
+    addlabels = TRUE
+    ) +
+    theme(
+        plot.title = element_text(hjust =0.5)
+    )
+
+scree <- tibble(
+    PC = seq_along(variance_explained), # creates sequence of integers along every entry
+    var = variance_explained,
+    cum = cumsum(variance_explained) #cumulative sum
+)
+```
+
+It should be noted that applying `prcomp()` to the entire training dataset to generate principal components serves only to explore the data and does not create any model inputs. Using the entire training dataset is solely for the purpose of gaining analytical insights, such as choosing the 90% threshold or recognizing that many variables contribute to the overall variance of the data. For subsequent models, the principal components are then generated using `preProcess` within the cross-validation process. This ensures that the actual error estimation remains leak-free.
+
+```{r}
+#| label: "needed-components-90"
+
+n_pc <- which(scree$cum >= 0.90)[1]
+
+n_pc
+```
+
+To explain 90% of the variance, up to seven principal components are needed, therefore only a small proportion of variables can be considered redundant. Each variable can be interpreted as measuring a new dimension to describe a company's cash-assets ratio. This aligns with the ENET findings, which showed that no variable is redundant and the L1 penalty did not eliminate redundancies. 
+
+```{r}
+#| label: "pca-var-circle"
+#| fig-cap: "Visualization of the Variance of the Variables that get explained by the first two PCs in the plane."
+
+fviz_pca_var(
+    pca_fit,
+    col.var = "cos2",
+    gradient.cols = c(
+        "grey", "gold", "red"
+    ),
+    repel = TRUE
+    ) +
+    theme_minimal()
+```
+
+As can already be seen in the scree plot (@fig-pca-fit), dimension 1 explains 35% of the variance and dimension 2 explains around 20%. Approximately 50% of the variance therefore lies outside these two principal components. The length and color of the arrows indicates how well the variance of the variables is explained by these two principal components. The color represents the `cos2`, which shows the percentage by which the variance of this variable is explained by the combination of these two principal components. A small percentage therefore indicates that dimensions other than these two explain the variance of a variable better.
+
+Looking at the directions of the arrows, two groups emerge in dimension 1. On the left are `roa`, `op_margin`, and `log_assets`. This can be interpreted as a correlation between these variables as their values increase. This could suggest that larger firms, as indicated by `log_assets`, also have a higher return on assets (`roa`) on average and are more profitable (`op_margin`). On the right are the variables `fin_cf_assets`, `rd_assets`, and `leverage`. This could mean that young firms, approximated here by the assumption of large research expenditures and therefore only conjecture, are dependent on external financing (`fin_cf_assets`).
+
+Now, when considering the variance of the variables explained by the principal components (see @tbl-explained-variance-per-variables), it becomes visible that for `roa = 0.82`, `op_margin = 0.66`, `fin_cf_assets = 0.61` `log_assets = 0.57` and `rd_assets = 0.4`, the majority of the variance is explained by principal component 1, as illustrated by the length of the arrows in the graph. `leverage`, for example, with a value of 0.26 in PC1 and a value of 0.43 in PC2, lies more in dimension 2. It should also be noted that PC1 and PC2 only explain 13% of the variance of the variable `invest_cf_assets`. This explains why assuming a group with this variable does not provide a high explanatory power.
+
+The angle between these arrows indicates the correlation between them. However, a limitation must be considered. This angle only shows the correlation of the variables in these two dimensions. This can differ significantly from the correlation of two variables in the entire dimension space. The plane only approximates the correlation to the extent of how the variables are explained by this plane. Thus, it can be said that the better the variances of this variables get explained by this plane, the better the overall correlation of these variables can be approximated by the correlation of these two variables in the plane. 
+
+For `op_margin` (0.76) and `roa` (0.82), the variance of these two is relatively well explained by the two principal components. Their small angle in the plane suggests a relatively strong correlation, which is confirmed by the correlation matrix in @fig-correlation-matrix-filtered, where they had a correlation of 0.73. For `invest_cf_assets` and `current_ratio`, the angle between them in the plane might also appear to indicate a correlation, but this does not occur across the entire dimension space, only in this specific combination of PC1 and PC2. This is because `invest_cf_assets` is not well explained by these two principal components. Looking at @fig-correlation-matrix-filtered, it is noticeable that they only have a correlation of 0.1, which underlines the view of this specific angle analysis. This indicates that this angle between the arrows should only be interpreted as supporting the correlation matrix.
+
+```{r}
+#| label: "tbl-explained-variance-per-variables"
+#| tbl-cap: "The explained variance of every variable per Principal Component."
+
+get_pca_var(pca_fit)$cos2 |>
+    round(2) |>
+    knitr::kable()
+```
+
+The table shows the complete explained variance of the variables in the context of the principal components. For `invest_cf_assets`, it is noticeable that most of the variance of this variable is explained by PC3. In geometric terms, this can be interpreted as this variable, with its orthogonal behaviour, spanning its own dimension compared to the others. It can therefore be assumed that the investment behaviour of firms is uncorrelated with the dimensions identified in the previous plot. According to the table, most variables reside in PC1, with over 50% of their variance explained by this dimension. For other variables such as `revenue_assets` and `depr_assets`, the main loading lies in other dimensions, which indirectly supports the hypothesis that the variance is distributed across the principal components. Furthermore, it can be noted that no component can be removed without losing information, as the components carry a certain portion of the total variance. However, what this table cannot demonstrate is whether these dimensions actually carry meaningful signals or are merely noise. This can be interpreted using the following models. A first indicator in this direction was the Elastic Net, which tends toward an OLS model due to its predictive power.
+
+## Models with PCA
+
+### Options
+
+The PC threshold is set to 0.9, meaning that only as many principal components are selected as are needed to represent 90% of the variance. Subsequent models are then trained using this reduced number of PCs to see if they perform just as well.
+
+```{r}
+#| label: "pca-options"
+
+pca_preprocess <- c(
+    "center",
+    "scale",
+    "pca"
+)
+
+pca_options <- list(
+    thresh = 0.90 # the introduced threshold
+)
+
+train_control_pca <- trainControl(
+    method = "repeatedcv",
+    number = 5,
+    repeats = 5,
+    preProcOptions = pca_options # newly added pca options with pca in every fold
+)
+```
+
+### OLS with PCs
+
+```{r}
+#| label: "model-ols-pca"
+
+set.seed(12345)
+
+fit_ols_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "lm",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca
+)
+```
+
+```{r}
+#| label: "results-ols-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE for the OLS Model with PCA."
+
+rmse_fit_ols_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_ols_pca,
+        training_data
+    )
+)
+
+rmse_ols_cv_pca <- min(fit_ols_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "OLS",
+        pca = "yes",
+        rmse_train = rmse_fit_ols_pca,
+        rmse_cv = rmse_ols_cv_pca,
+        fit = list(fit_ols_pca)
+    )
+
+tibble(
+    rmse_fit_ols_pca,
+    rmse_ols_cv_pca
+) |>
+rename(
+    "RMSE OLS Train" = rmse_fit_ols_pca,
+    "RMSE OLS CV" = rmse_ols_cv_pca
+) |>
+knitr::kable()
+```
+
+### Elastic Net with PCs
+
+```{r}
+#| label: "model-elastic-net-pca"
+#| warning: false
+#| tbl-cap: "The best Alpha and Lambda for the ENET Model with PCA."
+
+set.seed(12345)
+
+fit_elastic_net_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "glmnet",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca,
+    tuneGrid = as.data.frame(custom_grid)
+)
+
+fit_elastic_net_pca$bestTune |>
+    rename(
+        "Alpha" = alpha,
+        "Lambda" = lambda
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-enet-elastic-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE for the ENET Model with PCA."
+
+rmse_fit_elastic_net_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_elastic_net_pca,
+        training_data
+    )
+)
+
+rmse_elastic_net_cv_pca  <- min(fit_elastic_net_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Elastic Net",
+        pca = "yes",
+        rmse_train = rmse_fit_elastic_net_pca,
+        rmse_cv = rmse_elastic_net_cv_pca,
+        fit = list(fit_elastic_net_pca)
+    )
+
+tibble(
+    rmse_fit_elastic_net_pca,
+    rmse_elastic_net_cv_pca
+) |>
+rename(
+    "RMSE ENET Elastic Train" = rmse_fit_elastic_net_pca,
+    "RMSE ENET Elastic CV" = rmse_elastic_net_cv_pca
+) |>
+knitr::kable()
+```
+
+### Single Tree with PCs
+
+```{r}
+#| label: "model-tree-rf"
+
+set.seed(12345)
+
+fit_tree_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "rpart",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca,
+    tuneGrid = custom_tree_grid
+)
+```
+
+```{r}
+#| label: "results-tree-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE of the Tree Model with the best respective cp-Parameter with PCA."
+
+rmse_fit_tree_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_tree_pca,
+        training_data
+    )
+)
+
+rmse_tree_cv_pca  <- min(fit_tree_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Single Tree",
+        pca = "yes",
+        rmse_train = rmse_fit_tree_pca,
+        rmse_cv = rmse_tree_cv_pca,
+        fit = list(fit_tree_pca)
+    )
+tibble(
+    rmse_fit_tree_pca,
+    rmse_tree_cv_pca,
+    fit_tree_pca$bestTune
+) |>
+rename(
+    "RMSE Tree Train" = rmse_fit_tree_pca,
+    "RMSE Tree CV" = rmse_tree_cv_pca,
+    "Complexity Parameter" = cp
+) |>
+knitr::kable()
+```
+
+```{r}
+#| label: "fig-tree-cp-tuning-pca"
+#| fig-cap: "The visualization of the CV RMSE on the y-Axis in relation to the chosen Complexity Parameter with PCA."
+
+ggplot(
+    data = fit_tree_pca
+    ) +
+    scale_x_log10() +
+    annotate(
+        "point",
+        x = fit_tree_pca$bestTune$cp,
+        y = min(fit_tree_pca$results$RMSE),
+        color = "red",
+        size = 3
+    ) +
+    labs(
+        x = "Complexity Parameter (cp) (log)",
+        y = "CV-RMSE"
+    ) +
+    theme_minimal()
+```
+
+### Random Forest with PCs
+
+```{r}
+#| label: "model-rf-pca"
+#| warning: false
+#| tbl-cap: "The Number of Variables for the best CV RMSE for a Random Forest with PCA."
+
+set.seed(12345)
+
+fit_rf_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "rf",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca,
+    tuneGrid = rf_grid,
+    ntree = 500,
+    importance = TRUE
+)
+
+fit_rf_pca$bestTune |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-rf-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE for the Random Forest Model with PCA."
+
+rmse_fit_rf_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_rf_pca,
+        training_data
+    )
+)
+
+rmse_rf_cv_pca  <- min(fit_rf_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Random Forest",
+        pca = "yes",
+        rmse_train = rmse_fit_rf_pca,
+        rmse_cv = rmse_rf_cv_pca,
+        fit = list(fit_rf_pca)
+    )
+
+tibble(
+    rmse_fit_rf_pca,
+    rmse_rf_cv_pca
+) |>
+rename(
+    "RMSE Random Forest Train" = rmse_fit_rf_pca,
+    "RMSE Random Forest CV" = rmse_rf_cv_pca
+) |>
+knitr::kable()
+```
+
+### Boosting with PCs
+
+```{r}
+#| label: "model-gbm-pca"
+#| tbl-cap: "The best Hyperparameters for the GBM Model with PCA of the respective grid."
+
+set.seed(12345)
+
+fit_gbm_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "gbm",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca,
+    tuneGrid = gbm_grid,
+    verbose = FALSE
+)
+
+fit_gbm_pca$bestTune |>
+    rename(
+        "Number of Trees" = n.trees,
+        "Interaction Depth" = interaction.depth,
+        "Shrinkage" = shrinkage,
+        "Number of min. Obs. in Node" = n.minobsinnode
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-gbm-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE of the GBM Model with PCA."
+
+rmse_fit_gbm_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_gbm_pca,
+        training_data
+    )
+)
+
+rmse_gbm_cv_pca  <- min(fit_gbm_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "GBM",
+        pca = "yes",
+        rmse_train = rmse_fit_gbm_pca,
+        rmse_cv = rmse_gbm_cv_pca,
+        fit = list(fit_gbm_pca)
+    )
+
+tibble(
+    rmse_fit_gbm_pca,
+    rmse_gbm_cv_pca
+) |>
+rename(
+    "RMSE GBM Train" = rmse_fit_gbm_pca,
+    "RMSE GBM CV" = rmse_gbm_cv_pca
+) |>
+knitr::kable()
+```
+
+### Neural Networks with PCs
+
+```{r}
+#| label: "model-nn-pca"
+#| tbl-cap: "The best Size and Decay for a Neural Network Model with PCA."
+
+set.seed(12345)
+
+fit_nn_pca <- train(
+    cash_assets ~ log_assets + roa + leverage + current_ratio + revenue_assets + rd_assets + op_margin + invest_cf_assets + fin_cf_assets + depr_assets,
+    data = training_data,
+    method = "nnet",
+    preProcess = pca_preprocess,
+    trControl = train_control_pca,
+    tuneGrid = nn_grid,
+    linout = TRUE,
+    trace = FALSE,
+    maxit = 1000
+)
+
+fit_nn_pca$bestTune |>
+    rename(
+        "Size" = size,
+        "Decay" = decay
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "results-nn-pca"
+#| tbl-cap: "The RMSE Train and the CV RMSE for a Neural Network Model with PCA."
+
+rmse_fit_nn_pca <- rmse(
+    training_data$cash_assets,
+    predict(
+        fit_nn_pca,
+        training_data
+    )
+)
+
+rmse_nn_cv_pca  <- min(fit_nn_pca$results$RMSE)
+
+results_table <- results_table |>
+    add_row(
+        model = "Neural Network",
+        pca = "yes",
+        rmse_train = rmse_fit_nn_pca,
+        rmse_cv = rmse_nn_cv_pca,
+        fit = list(fit_nn_pca)
+    )
+
+tibble(
+    rmse_fit_nn_pca,
+    rmse_nn_cv_pca
+) |>
+rename(
+    "RMSE Neural Network Train" = rmse_fit_nn_pca,
+    "RMSE Neural Network CV" = rmse_nn_cv_pca
+) |>
+knitr::kable()
+```
+
+# Final Overview
+
+```{r}
+#| label: "sorted-table-results"
+#| tbl-cap: "Overview of the RMSE Train and the CV RMSE of the Models without PCA and with PCA."
+
+results_table_sorted <- results_table |>
+    arrange(rmse_cv) # arrange to sort for the best and slice later on for the best 
+
+results_table_sorted |>
+    select(-fit) |>
+    rename(
+        "Model" = model,
+        "PCA" = pca,
+        "RMSE Train" = rmse_train,
+        "RMSE CV" = rmse_cv
+    ) |>
+    knitr::kable()
+```
+
+```{r}
+#| label: "fig-chart-sorted-results"
+#| fig-cap: "Chart of the sorted Performance of the models."
+
+ggplot(
+    data = results_table_sorted,
+    aes(
+        x = fct_reorder( # sorts the labels as factor based on theur cv_rmse
+            paste( # create one label for every model out of two columns from before
+                model,
+                pca,
+                sep = " / "
+            ),
+            rmse_cv
+        ),
+        y = rmse_cv,
+        fill = pca
+    )
+    )+
+    geom_col() +
+    coord_flip() + # roatetes the diagram 90 degrees to better show the names of the models horizontally
+    labs(
+        x = "Model / PCA",
+        y = "CV RMSE",
+        fill = "PCA"
+    ) +
+    theme_minimal()
+```
+
+The chart in @fig-chart-sorted-results shows that the tree model performs worse with PCA. This is because PCA rotation creates linear combinations that the predictor generally struggles to handle. PCA rotates the coordinate system in the direction of highest variance. If a non-linear relationship occurs for a single variable, such as `log_assets`, a tree would place a threshold orthogonal to this axis. After rotation, this process no longer works smoothly because the coordinate system has been rotated. The tree can now only split along the variance of the PCs, but not along the dependencies of the variables. A relationship that previously existed in one dimension may thus be stretched across two or more dimensions, forcing the tree to perform more splits to capture the same relationship. With the same number of splits, one could therefore assume that the PCA model will perform worse.
+
+In general, every model performs worse with PCA, which supports the previous assumption that there is no redundant information in the components. PCA merely reduces the predictive power of the models.
+
+The OLS model isn't very good when it comes to prediction because it adds a constant value to the cash-to-asset ratio, which is highly unlikely to occur in the real world. For example, large firms tend to hold less cash relative to their size, suggesting that the ratio shouldn't increase by the same amount in this range for `log_assets` as it might for small firms. OLS could potentially account for this, but only if these interaction effects are already incorporated into the equation. Therefore, one needs to know in advance how variables depend on each other, which is particularly difficult in such a large variable space. Trees are better in this respect because they directly perform the splits based on the data to automatically reduce the error.
+
+```{r}
+#| label: "out-of-range-test"
+
+predicted_ols <- predict(
+    fit_ols,
+    test_data
+)
+
+range(predicted_ols)
+
+sum(predicted_ols < 0 | predicted_ols > 1)
+```
+
+Another limitation could be the range of the target variable. `cash_assets` is, by definition, bound between 0 and 1. Additive models like OLS and GBM can predict values ​​outside this range, while averaging models like Random Forest or Single Trees retain their predictions within this range. This can also be supported by a calculation. If we look at the minimum prediction of the OLS model, the minimum prediction falls to the value -0.022, and a total of 5 values ​​fall outside the interval [0,1]. These values ​​are therefore impossible.
+
+```{r}
+#| label: "comparison-pca"
+#| fig-cap: "Visualization of the model performance with PCA."
+
+resamples_with_pca <- resamples(
+    list(
+        OLS = fit_ols,
+        ENET = fit_elastic_net,
+        Tree = fit_tree,
+        RF = fit_rf,
+        GBM = fit_gbm,
+        NN = fit_nn,
+        "OLS PCA" = fit_ols_pca,
+        "ENET PCA" = fit_elastic_net_pca,
+        "Tree PCA" = fit_tree_pca,
+        "RF PCA" = fit_rf_pca,
+        "GBM PCA" = fit_gbm_pca,
+        "NN PCA" = fit_nn_pca
+    )
+)
+
+ggplot( # use the ggplot resamples method to visualize
+    data = resamples_with_pca,
+    metric = "RMSE"
+    ) +
+    labs(
+        x = "Model",
+        y = "CV RMSE"
+    ) +
+    theme_minimal()
+```
+
+```{r}
+#| label: "test-loss"
+#| tbl-cap: "The best performing model tested against the test data."
+
+best_result <- results_table_sorted |>
+    slice(1)
+
+best_fit <- best_result$fit[[1]]
+
+predicted_test <- predict(
+    best_fit,
+    test_data
+)
+
+rmse_test <- rmse(
+    test_data$cash_assets,
+    predicted_test
+)
+
+r2_test <- 1 - sum((test_data$cash_assets - predicted_test)^2) / sum((test_data$cash_assets - mean(test_data$cash_assets))^2)
+
+tibble(
+    model = best_result$model,
+    pca = best_result$pca,
+    rmse_cv = best_result$rmse_cv,
+    rmse_test = rmse_test,
+    r2_test = r2_test
+
+) |>
+rename(
+    "Model" = model,
+    "PCA" = pca,
+    "RMSE CV" = rmse_cv,
+    "RMSE Test" = rmse_test,
+    "R2 Test" = r2_test
+) |>
+knitr::kable()
+```
+
+The RMSE test and CV-RMSE are close together, which is a good sign of good generalization and suggests that no overfitting has occurred. However, it must be noted that there is an average deviation of 0.14 in the ratio, indicating that the model is not very accurate. Since `cash_assets` is a ratio and lies between 0 and 1, this can be interpreted as the predictions being off by an average of 0.14 ratio points, which is not good enough for a simple prediction. Therefore, it can be said that the cash-to-asset ratio can be predicted to some extent using fundamental data, but a large part of it remains unexplained.
+
+This is confirmed by the $R^2$ of approximately 0.5, which means that the GBM reduces the square loss of a simple mean model by 50%. In other words, half of the deviation in a company's cash holdings is explained by the fundamental data found in the company's balance sheet. The sector data from Damodaran, which was processed earlier in this work, could have added further dimensions, but these were not used due to the identified lack of availability for all tickers. With greater availability, the predictive power could potentially have been improved. Furthermore, the models learned the macroeconomic conditions from 2023, which suggests that data from other years would likely perform worse. The models would have needed to be trained with data from other years to obtain a good model for those specific years. However, this cannot be said with certainty.
+
+# Variable Importance
+
+## Random Forest
+
+```{r}
+#| label: "fig-rf-importance-measures"
+#| fig-cap: "Variable Importance of the Random Forest Model."
+
+varImpPlot(
+    fit_rf$finalModel,
+    main = "Random Forest: Variable Importance"
+) 
+```
+
+As @fig-rf-importance-measures shows, both measures filter out the first three variables `current_ratio`, `rd_assets` and `log_assets`.
+
+## Boosting
+
+```{r}
+#| label: "tbl-gbm-importance-measures"
+#| tbl-cap: "Relative Influence of the GBM Model."
+
+summary(
+    fit_gbm$finalModel,
+    plotit = FALSE # no plot, only the data frame
+) |>
+rename(
+    "Variable" = var,
+    "Relative Influence" = rel.inf
+) |>
+knitr::kable()
+```
+
+As shown in @fig-rf-importance-measures and @tbl-gbm-importance-measures, both algorithms place the same three variables at the top, with the first four already containing 70% of the relative influence. One limitation of these importance measures is that `current_ratio` already includes cash in the numerator through `AssetsCurrent`. Due to the previously mentioned mechanical coupling, it is dependent on the target variable `cash_assets`. Therefore, its high ranking in both importance measures is to be expected. However, this is not problematic for the model's pure predictive power, as this variable is present at the time of prediction through the SEC data and increases the predictive power. The economic interpretation, however, must be considered within this limitation, as must the resulting $R^2$ of 0.5. A further calculation, which does not include `current_ratio`, could be performed for confirmation.
+
+# Conclusion
+
+The central question of the coursework was whether a firm's cash-to-asset ratio could be predicted by the fundamental data the firm submits to the SEC. The results demonstrated that this appears possible to a certain extent. The best-performing model, GBM, with an R² of 0.5 on test data, explained half of the variation in a firm's cash holdings within a year. The other half remains unexplained and could be attributed to management decisions and macroeconomic factors not reflected in the fundamentals. Linear models were significantly outperformed by non-linear ones, with the single-tree model performing the worst and overfitting the data. PCA degraded the predictive power of the models, and ENET became an OLS.
